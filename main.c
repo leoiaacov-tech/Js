@@ -32,7 +32,8 @@ static uint8_t world[WX][WY][WZ];
 static Player pl[2];
 static Animal an[NMOB];
 static uint8_t top_[WX][WZ], lm[WX][WY][WZ];
-static int gems, night;
+static int gems, night, fogr, fogg, fogb;
+static uint8_t hi_[WX][WZ], hg_[WX][WZ];
 static Part pt[32];
 static uint8_t padbuf[2][34];
 static uint32_t seed = 12345, ticks;
@@ -177,7 +178,7 @@ static void camera(int x, int y, int z, int yaw, int pitch) {
     MATRIX m = {{{ ccy, 0, -csy }, { -(csp * csy >> 12), ccp, -(csp * ccy >> 12) }, { ccp * csy >> 12, csp, ccp * ccy >> 12 }}, { 0, 0, 0 }};
     __asm__ volatile("" : : "r"(&m) : "memory"); gte_SetRotMatrix(&m); gte_SetTransMatrix(&m);
 }
-static int otz_of(int z) { z = (z >> 2) + 8; return z >= OTN - 2 ? OTN - 3 : z; }
+static int otz_of(int z) { z = (z >> 3) + 8; return z >= OTN - 2 ? OTN - 3 : z; }
 static int offscreen(const int16_t *a, int n) {
     int l = 1, r = 1, u = 1, d = 1;
     for (int i = 0; i < n; i++) {
@@ -189,6 +190,8 @@ static int offscreen(const int16_t *a, int n) {
 static void relight(void) {
     for (int x = 0; x < WX; x++) for (int z = 0; z < WZ; z++) {
         int h = WY - 1; while (h > 0 && !solid(world[x][h][z])) h--; top_[x][z] = h;
+        h = WY - 1; while (h > 0 && (world[x][h][z] == AIR || world[x][h][z] == FLOWER)) h--; hi_[x][z] = h;
+        while (h > 0 && (world[x][h][z] == AIR || world[x][h][z] == FLOWER || world[x][h][z] == LEAVES || world[x][h][z] == WOOD)) h--; hg_[x][z] = h;
         for (int y = 0; y < WY; y++) lm[x][y][z] = 0;
     }
     for (int x = 0; x < WX; x++) for (int y = 0; y < WY; y++) for (int z = 0; z < WZ; z++) if (world[x][y][z] == LAMP)
@@ -198,6 +201,46 @@ static void relight(void) {
         }
 }
 /* cara: origen o, ejes a (u) y b (v), subdividida n x n */
+/* recorte contra la camara: evita huecos y transparencias de cerca */
+typedef struct { int x, y, z, u, v, r, g, b; } CV;
+static int ofy = 120;
+static int dist_plane(const CV *p, int k) {
+    return k == 0 ? p->z - 40 : k == 1 ? p->z * 5 / 4 - p->x : k == 2 ? p->z * 5 / 4 + p->x : k == 3 ? p->z - p->y : p->z + p->y;
+}
+static void clipped(const V3 *w, const int *u, const int *v, const int *col, int semi) {
+    static const uint8_t ord[4] = {0, 1, 3, 2};
+    CV buf[2][12]; int n = 4, cur = 0;
+    for (int i = 0; i < 4; i++) {
+        int k = ord[i], x = w[k].x - camx, y = camy - w[k].y, z = w[k].z - camz;
+        int z1 = (x * csy + z * ccy) >> 12;
+        buf[0][i] = (CV){ (x * ccy - z * csy) >> 12, (y * ccp - z1 * csp) >> 12, (y * csp + z1 * ccp) >> 12, u[k], v[k], col[k] & 255, col[k] >> 8 & 255, col[k] >> 16 & 255 };
+    }
+    for (int pl_ = 0; pl_ < 5; pl_++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const CV *a = &buf[cur][i], *b = &buf[cur][(i + 1) % n];
+            int da = dist_plane(a, pl_), db_ = dist_plane(b, pl_);
+            if (da >= 0) buf[cur ^ 1][m++] = *a;
+            if ((da >= 0) != (db_ >= 0)) {
+#define L(f) a->f + (b->f - a->f) * da / (da - db_)
+                buf[cur ^ 1][m++] = (CV){ L(x), L(y), L(z), L(u), L(v), L(r), L(g), L(b) };
+            }
+        }
+        n = m; cur ^= 1; if (n < 3) return;
+    }
+    for (int i = 1; i < n - 1; i++) {
+        const CV *t[3] = { &buf[cur][0], &buf[cur][i], &buf[cur][i + 1] };
+        POLY_GT3 *q = alloc(sizeof(POLY_GT3)); if (!q) return;
+        setPolyGT3(q);
+        int sx[3], sy[3];
+        for (int k = 0; k < 3; k++) { int z = t[k]->z < 40 ? 40 : t[k]->z; sx[k] = 160 + t[k]->x * 160 / z; sy[k] = ofy + t[k]->y * 160 / z; }
+        setXY3(q, sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
+        setUV3(q, t[0]->u, t[0]->v, t[1]->u, t[1]->v, t[2]->u, t[2]->v);
+        setRGB0(q, t[0]->r, t[0]->g, t[0]->b); setRGB1(q, t[1]->r, t[1]->g, t[1]->b); setRGB2(q, t[2]->r, t[2]->g, t[2]->b);
+        q->tpage = semi ? tpw : tpg; q->clut = 0; setSemiTrans(q, semi);
+        addPrim(ot + otz_of((t[0]->z + t[1]->z + t[2]->z) / 3), q);
+    }
+}
 static void face(V3 o, V3 a, V3 b, int tile, int shade, int n, int semi) {
     int nx = a.y * b.z - a.z * b.y, ny = a.z * b.x - a.x * b.z, nz = a.x * b.y - a.y * b.x;
     int cr[4], cg[4], cb[4];
@@ -224,16 +267,20 @@ static void face(V3 o, V3 a, V3 b, int tile, int shade, int n, int semi) {
     }
     for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) {
         int32_t s[4]; int z[4], ok = 1, col[4];
+        V3 wp[4]; int tu[4], tv[4];
         for (int k = 0; k < 4; k++) {
             int u = i + (k & 1), v = j + (k >> 1);
             V3 p = { o.x + (a.x * u + b.x * v) / n, o.y + (a.y * u + b.y * v) / n, o.z + (a.z * u + b.z * v) / n };
             if (n == 1) { s[k] = s4[k]; z[k] = z4[k]; ok = vis; } else ok &= project(p, &s[k], &z[k]);
+            wp[k] = p; tu[k] = tile * 16 + (k & 1 ? (i + 1) * 16 / n - 1 : i * 16 / n); tv[k] = k >> 1 ? (j + 1) * 16 / n - 1 : j * 16 / n;
 #define MIX(c) (((c[0] * (n - u) + c[1] * u) * (n - v) + (c[2] * (n - u) + c[3] * u) * v) / (n * n))
             int R = cr[k], G = cg[k], Bl = cb[k];
             if (n > 1) { R = MIX(cr); G = MIX(cg); Bl = MIX(cb); }
             col[k] = (R > 255 ? 255 : R) | (G > 255 ? 255 : G) << 8 | (Bl > 255 ? 255 : Bl) << 16;
         }
-        if (!ok || offscreen((int16_t *)s, 4)) continue;
+        for (int k = 0; k < 4 && ok; k++) { int x = (int16_t)s[k], y = s[k] >> 16; ok = x > -300 && x < 620 && y > -150 && y < 390; }
+        if (!ok) { clipped(wp, tu, tv, col, semi); continue; }
+        if (offscreen((int16_t *)s, 4)) continue;
         POLY_GT4 *q = alloc(sizeof(POLY_GT4)); if (!q) return;
         setPolyGT4(q);
         *(int32_t *)&q->x0 = s[0]; *(int32_t *)&q->x1 = s[1]; *(int32_t *)&q->x2 = s[2]; *(int32_t *)&q->x3 = s[3];
@@ -333,6 +380,23 @@ static void generate(void) {
     for (int i = 0; i < 8; ) {
         int x = 3 + rnd(WX - 6), z = 3 + rnd(WZ - 6), y = surface(x, z);
         if (y < WY && get(x, y, z) == AIR) { world[x][y][z] = GEM; i++; }
+    }
+    static const uint8_t home[4][2] = {{8,8},{35,9},{9,35},{33,33}};
+    for (int k = 0; k < 4; k++) {
+        int hx = home[k][0], hz = home[k][1], y = surface(hx + 2, hz + 2);
+        if (y < SEA + 2) y = SEA + 2;
+        if (y > WY - 7) y = WY - 7;
+        for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) for (int c = 0; c < WY; c++) {
+            int edge = i == 0 || i == 4 || j == 0 || j == 4;
+            uint8_t *b = &world[hx + i][c][hz + j];
+            if (c < y - 1) { if (!*b || *b == WATER) *b = DIRT; }
+            else if (c == y - 1) *b = PLANKS;
+            else if (c < y + 3) *b = edge && !(i == 2 && j == 0 && c < y + 2) ? ((i % 4 == 0 && j % 4 == 0) ? WOOD : (c == y + 1 && (i == 2 || j == 2)) ? AIR : PLANKS) : AIR;
+            else if (c == y + 3) *b = BRICK;
+            else if (c == y + 4) *b = edge ? AIR : BRICK;
+            else *b = AIR;
+        }
+        world[hx + 3][y][hz + 3] = LAMP;
     }
     relight();
 }
@@ -472,21 +536,57 @@ static void outline(int bx, int by, int bz) {
         LINE_F2 *l = alloc(sizeof(LINE_F2)); if (!l) return;
         setLineF2(l); setRGB0(l, 255, 255, 255);
         setXY2(l, (int16_t)s[i], s[i] >> 16, (int16_t)s[i | k], s[i | k] >> 16);
-        int d = otz_of((z[i] + z[i | k]) >> 1) - 24;
+        int d = otz_of((z[i] + z[i | k]) >> 1) - 12;
         addPrim(ot + (d < 4 ? 4 : d), l);
     }
 }
+static const uint8_t pc[13][3] = {{0,0,0},{80,165,55},{130,92,60},{125,125,130},{215,200,135},{105,78,45},{42,112,38},{175,135,82},{160,75,62},{45,105,205},{230,50,60},{250,200,90},{60,240,250}};
+static void quad(V3 a, V3 b, V3 c, V3 d, int id, int sh, int fog) {
+    int32_t s[4]; int z[4];
+    if (!project(a, &s[0], &z[0]) || !project(b, &s[1], &z[1]) || !project(c, &s[2], &z[2]) || !project(d, &s[3], &z[3]) || offscreen((int16_t *)s, 4)) return;
+    POLY_F4 *q = alloc(sizeof(POLY_F4)); if (!q) return;
+    setPolyF4(q);
+    *(int32_t *)&q->x0 = s[0]; *(int32_t *)&q->x1 = s[1]; *(int32_t *)&q->x2 = s[2]; *(int32_t *)&q->x3 = s[3];
+    int l = sh * light >> 7, R = pc[id][0] * l >> 7, G = pc[id][1] * l >> 7, Bl = pc[id][2] * l >> 7;
+    setRGB0(q, R + ((fogr - R) * fog >> 8), G + ((fogg - G) * fog >> 8), Bl + ((fogb - Bl) * fog >> 8));
+    addPrim(ot + otz_of((z[0] + z[1] + z[2] + z[3]) >> 2), q);
+}
+/* columna simplificada: tapa y las dos paredes que miran a la camara */
+static void column(int x, int z, int y, int low, int id, int idw, int fog) {
+    int X = x * B, Z = z * B, Y = (y + 1) * B - (id == WATER ? 40 : 0);
+    int zf = camz < Z ? Z : Z + B, xf = camx < X ? X : X + B;
+    if (camy > Y) quad((V3){X, Y, Z + B}, (V3){X + B, Y, Z + B}, (V3){X, Y, Z}, (V3){X + B, Y, Z}, id, 128, fog);
+    if (id == WATER) return;
+    int nz = camz < Z ? z - 1 : z + 1, nx = camx < X ? x - 1 : x + 1;
+    int a = low >= 0 ? low : nz >= 0 && nz < WZ ? hg_[x][nz] : y - 1, b = low >= 0 ? low : nx >= 0 && nx < WX ? hg_[nx][z] : y - 1;
+    if ((camz < Z || camz > Z + B) && a < y) quad((V3){X, Y, zf}, (V3){X + B, Y, zf}, (V3){X, (a + 1) * B, zf}, (V3){X + B, (a + 1) * B, zf}, idw, 104, fog);
+    if ((camx < X || camx > X + B) && b < y) quad((V3){xf, Y, Z}, (V3){xf, Y, Z + B}, (V3){xf, (b + 1) * B, Z}, (V3){xf, (b + 1) * B, Z + B}, idw, 84, fog);
+}
+static void far_column(int x, int z, int near, int far) {
+    int dx = x * B + 128 - camx, dz = z * B + 128 - camz;
+    int z1 = (dx * csy + dz * ccy) >> 12, side = (dx * ccy - dz * csy) >> 12;
+    if (z1 < 0 || (side < 0 ? -side : side) > z1 + 600) return;
+    int ax = dx < 0 ? -dx : dx, az = dz < 0 ? -dz : dz, d = ax > az ? ax + az * 3 / 8 : az + ax * 3 / 8;
+    int fog = (d - near * B) * 190 / ((far - near) * B);
+    fog = fog < 0 ? 0 : fog > 200 ? 200 : fog;
+    int g = hg_[x][z], t = hi_[x][z], id = world[x][g][z];
+    column(x, z, g, -1, id, id == GRASS ? DIRT : id, fog);
+    if (t > g) { int u = world[x][t][z]; column(x, z, t, u == LEAVES ? t - 2 : g, u, u, fog); }
+}
 static void scene(int view, int top, int h) {
     Player *p = &pl[view];
-    gte_SetGeomOffset(160, top + h / 2);
+    gte_SetGeomOffset(160, top + h / 2); ofy = top + h / 2;
     if (state == 0) {
         int a = ticks * 4;
         camera(24 * B - (isin(a) * 2400 >> 12), 15 * B, 24 * B - (icos(a) * 2400 >> 12), a, 420);
     } else camera(p->x, p->y + 400, p->z, p->yaw, p->pitch);
-    int R = state == 0 ? 11 : nplayers == 2 ? 6 : 8;
+    int R = state == 0 ? 7 : nplayers == 2 ? 5 : 7;
     int cx = state == 0 ? 24 : p->x / B, cz = state == 0 ? 24 : p->z / B;
-    for (int x = cx - R; x <= cx + R; x++) for (int z = cz - R; z <= cz + R; z++) {
-        if (x < 0 || z < 0 || x >= WX || z >= WZ || (x - cx) * (x - cx) + (z - cz) * (z - cz) > R * R + R) continue;
+    int F = state == 0 ? 20 : nplayers == 2 ? 11 : 19;
+    for (int x = cx - F; x <= cx + F; x++) for (int z = cz - F; z <= cz + F; z++) {
+        if (x < 0 || z < 0 || x >= WX || z >= WZ) continue;
+        int d2 = (x - cx) * (x - cx) + (z - cz) * (z - cz);
+        if (d2 > R * R + R) { if (d2 <= F * F) far_column(x, z, R, F); continue; }
         for (int y = 0; y < WY; y++) if (world[x][y][z] && !(solid(get(x, y + 1, z)) && solid(get(x - 1, y, z)) && solid(get(x + 1, y, z)) && solid(get(x, y, z - 1)) && solid(get(x, y, z + 1)) && solid(get(x, y - 1, z)))) block(x, y, z, world[x][y][z]);
     }
     if (state && p->hit) outline(p->tx, p->ty, p->tz);
@@ -538,7 +638,6 @@ static void scene(int view, int top, int h) {
         box(o->x, o->y + 335, o->z, 65, 120, 65, 230, 180, 140);
         box(o->x + (sn * 62 >> 12), o->y + 390, o->z + (cs * 62 >> 12), 20, 25, 20, 30, 30, 60);
     }
-    static const uint8_t pc[13][3] = {{0,0,0},{80,170,55},{135,95,60},{128,128,132},{220,205,140},{110,80,45},{45,120,40},{180,140,85},{165,70,55},{45,105,210},{230,50,60},{250,200,90},{60,240,250}};
     for (int i = 0; i < 32; i++) {
         int32_t s; int z;
         if (!pt[i].life || !project((V3){pt[i].x, pt[i].y, pt[i].z}, &s, &z)) continue;
@@ -632,6 +731,11 @@ int main(void) {
         light = 48 + (80 * day >> 12);
         night = day < 1200;
 
+        {
+            int dusk = 70 - (day > 2048 ? day - 2048 : 2048 - day) / 24; if (dusk < 0) dusk = 0;
+            fogr = 30 + (150 * day >> 12) + dusk * 2; if (fogr > 255) fogr = 255;
+            fogg = 30 + (190 * day >> 12) + dusk / 2; fogb = 60 + (190 * day >> 12);
+        }
         db ^= 1;
         Frame *f = &fr[db];
         np = f->p;
@@ -656,13 +760,11 @@ int main(void) {
             /* cielo y recorte: se insertan al final para dibujarse primero */
             POLY_G4 *sk = alloc(sizeof(POLY_G4));
             if (sk) {
-                setPolyG4(sk); setXYWH(sk, 0, top, 320, h);
+                setPolyG4(sk); int hz = h / 2 - (ccp > 300 ? csp * 160 / ccp : 0); hz = hz < 8 ? 8 : hz > h ? h : hz;
+                setXYWH(sk, 0, top, 320, hz);
+                rect(OTN - 1, 0, top + hz, 320, h - hz, fogr, fogg, fogb, 0);
                 int R = 12 + (60 * day >> 12), G = 14 + (120 * day >> 12), Bl = 40 + (190 * day >> 12);
-                int dusk = 70 - (day > 2048 ? day - 2048 : 2048 - day) / 24; if (dusk < 0) dusk = 0;
-                setRGB0(sk, R, G, Bl); setRGB1(sk, R, G, Bl);
-                int R2 = 30 + (150 * day >> 12) + dusk * 2, G2 = 30 + (190 * day >> 12) + dusk / 2, B2 = 60 + (190 * day >> 12);
-                if (R2 > 255) R2 = 255;
-                setRGB2(sk, R2, G2, B2); setRGB3(sk, R2, G2, B2); addPrim(ot + OTN - 1, sk);
+                setRGB0(sk, R, G, Bl); setRGB1(sk, R, G, Bl); setRGB2(sk, fogr, fogg, fogb); setRGB3(sk, fogr, fogg, fogb); addPrim(ot + OTN - 1, sk);
             }
             DR_AREA *a = alloc(sizeof(DR_AREA));
             if (a) {
