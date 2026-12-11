@@ -1,0 +1,25 @@
+name: Compilar PS1
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Descargar PSn00bSDK 0.24
+        run: |
+          R=https://github.com/Lameguy64/PSn00bSDK/releases/download/v0.24
+          curl -fsSLO $R/PSn00bSDK-0.24-Linux.zip
+          unzip -q PSn00bSDK-0.24-Linux.zip -d "$HOME/sdk"
+          chmod -R +x "$HOME/sdk"
+      - name: Compilar
+        run: |
+          S="$HOME/sdk/PSn00bSDK-0.24-Linux"
+          export PATH="$S/bin:$PATH"
+          export PSN00BSDK_LIBS="$S/lib/libpsn00b"
+          cmake -S . -B build -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE="$S/lib/libpsn00b/cmake/sdk.cmake" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          cp build/minecraft.exe Minecraft_PS1.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Minecraft_PS1
+          path: Minecraft_PS1.exe
