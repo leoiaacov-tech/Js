@@ -13,7 +13,7 @@
 #define SEA 4
 #define B 256
 #define OTN 1024
-#define PBUF 131072
+#define PBUF 196608
 enum { AIR, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, PLANKS, BRICK, WATER, FLOWER };
 
 typedef struct { DISPENV disp; DRAWENV draw; uint32_t ot[2][OTN]; uint8_t p[PBUF]; } Frame;
@@ -130,14 +130,14 @@ typedef struct { int x, y, z; } V3;
 static int project(V3 w, int32_t *sxy, int *sz) {
     SVECTOR v = { w.x - camx, camy - w.y, w.z - camz, 0 };
     int32_t z;
-    gte_ldv0(&v); gte_rtps(); gte_stsxy(sxy); gte_stsz(&z);
+    __asm__ volatile("" : : "r"(&v) : "memory"); gte_ldv0(&v); gte_rtps(); gte_stsxy(sxy); gte_stsz(&z);
     *sz = z; return z > 90;
 }
 static void camera(int x, int y, int z, int yaw, int pitch) {
     camx = x; camy = y; camz = z;
     csy = isin(yaw); ccy = icos(yaw); csp = isin(pitch); ccp = icos(pitch);
     MATRIX m = {{{ ccy, 0, -csy }, { -(csp * csy >> 12), ccp, -(csp * ccy >> 12) }, { ccp * csy >> 12, csp, ccp * ccy >> 12 }}, { 0, 0, 0 }};
-    gte_SetRotMatrix(&m); gte_SetTransMatrix(&m);
+    __asm__ volatile("" : : "r"(&m) : "memory"); gte_SetRotMatrix(&m); gte_SetTransMatrix(&m);
 }
 static int otz_of(int z) { z = (z >> 2) + 8; return z >= OTN - 2 ? OTN - 3 : z; }
 static int offscreen(const int16_t *a, int n) {
@@ -179,8 +179,8 @@ static void block(int x, int y, int z, int id) {
     int d = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy) + (dz < 0 ? -dz : dz);
     int n = d < 500 ? 4 : d < 1000 ? 2 : 1;
     if (id == FLOWER) {
-        face((V3){X, Y + B, Z}, (V3){B, 0, B}, (V3){0, -B, 0}, 10, 128, n, 0);
-        face((V3){X + B, Y + B, Z}, (V3){-B, 0, B}, (V3){0, -B, 0}, 10, 128, n, 0);
+        face((V3){X + 64, Y + 150, Z + 64}, (V3){128, 0, 128}, (V3){0, -150, 0}, 10, 128, 1, 0);
+        face((V3){X + 192, Y + 150, Z + 64}, (V3){-128, 0, 128}, (V3){0, -150, 0}, 10, 128, 1, 0);
         return;
     }
     int w = id == WATER, t = top[id], s = side[id];
@@ -235,7 +235,7 @@ static void generate(void) {
     for (int i = 0; i < 90; i++) {
         int x = 2 + rnd(WX - 4), z = 2 + rnd(WZ - 4), y = surface(x, z);
         if (get(x, y - 1, z) != GRASS || get(x, y, z) != AIR || y > WY - 6) continue;
-        if (i >= 18) { world[x][y][z] = FLOWER; continue; }
+        if (i >= 11 || (x > 11 && x < 22 && z > 11 && z < 22)) { world[x][y][z] = FLOWER; continue; }
         for (int a = -2; a <= 2; a++) for (int b = -2; b <= 2; b++) for (int c = 2; c <= 4; c++) {
             int r = c == 4 ? 1 : 2;
             if (a >= -r && a <= r && b >= -r && b <= r && (a * a + b * b < 7) && !world[x + a][y + c][z + b]) world[x + a][y + c][z + b] = LEAVES;
@@ -271,23 +271,27 @@ static uint16_t buttons(int i) {
     return p->stat ? 0 : (uint16_t)~p->btn;
 }
 static void update_player(Player *p, uint16_t b, uint16_t hit) {
-    if (b & PAD_SQUARE) p->yaw -= 40;
-    if (b & PAD_CIRCLE) p->yaw += 40;
-    if (b & PAD_TRIANGLE) p->pitch -= 28;
-    if (b & PAD_CROSS) p->pitch += 28;
+    if (b & PAD_SQUARE) p->yaw -= 52;
+    if (b & PAD_CIRCLE) p->yaw += 52;
+    if (b & PAD_TRIANGLE) p->pitch -= 36;
+    if (b & PAD_CROSS) p->pitch += 36;
     if (p->pitch < -900) p->pitch = -900;
     if (p->pitch > 900) p->pitch = 900;
     int f = !!(b & PAD_UP) - !!(b & PAD_DOWN), s = !!(b & PAD_RIGHT) - !!(b & PAD_LEFT);
     int sn = isin(p->yaw), cs = icos(p->yaw);
-    int mx = (f * sn + s * cs) * 22 >> 12, mz = (f * cs - s * sn) * 22 >> 12;
+    int mx = (f * sn + s * cs) * 34 >> 12, mz = (f * cs - s * sn) * 34 >> 12;
     int water = get(p->x / B, p->y / B, p->z / B) == WATER;
     if (water) { mx /= 2; mz /= 2; }
+    if (p->ground && !fly && (f || s) && hits(p->x + mx * 3, p->y, p->z + mz * 3) && !hits(p->x + mx * 3, p->y + B + 8, p->z + mz * 3)) { p->vy = 60; p->ground = 0; }
+    else if (p->ground) p->vy = 0;
+    int jump = p->vy;
     if (!hits(p->x + mx, p->y, p->z)) p->x += mx;
     if (!hits(p->x, p->y, p->z + mz)) p->z += mz;
     if (f || s) p->walk += 140;
     if (fly) p->vy = b & PAD_SELECT ? 24 : ((b & (PAD_L2 | PAD_R2)) == (PAD_L2 | PAD_R2)) ? -24 : 0;
     else {
         if ((b & PAD_SELECT) && (p->ground || water)) p->vy = water ? 24 : 60;
+        if (jump == 60) p->vy = 60;
         p->vy -= water ? 3 : 6;
         if (p->vy < (water ? -16 : -90)) p->vy = water ? -16 : -90;
     }
@@ -335,6 +339,19 @@ static void update_world(void) {
     for (int i = 0; i < 32; i++) if (pt[i].life) { pt[i].life--; pt[i].x += pt[i].vx; pt[i].y += pt[i].vy; pt[i].z += pt[i].vz; pt[i].vy -= 3; }
 }
 
+static void outline(int bx, int by, int bz) {
+    int32_t s[8]; int z[8];
+    for (int i = 0; i < 8; i++)
+        if (!project((V3){bx * B + (i & 1 ? B + 3 : -3), by * B + (i & 4 ? B + 3 : -3), bz * B + (i & 2 ? B + 3 : -3)}, &s[i], &z[i])) return;
+    for (int i = 0; i < 8; i++) for (int k = 1; k <= 4; k <<= 1) {
+        if (i & k) continue;
+        LINE_F2 *l = alloc(sizeof(LINE_F2)); if (!l) return;
+        setLineF2(l); setRGB0(l, 255, 255, 255);
+        setXY2(l, (int16_t)s[i], s[i] >> 16, (int16_t)s[i | k], s[i | k] >> 16);
+        int d = otz_of((z[i] + z[i | k]) >> 1) - 24;
+        addPrim(ot + (d < 4 ? 4 : d), l);
+    }
+}
 static void scene(int view, int top, int h) {
     Player *p = &pl[view];
     gte_SetGeomOffset(160, top + h / 2);
@@ -342,12 +359,13 @@ static void scene(int view, int top, int h) {
         int a = ticks * 4;
         camera(16 * B - (isin(a) * 2200 >> 12), 13 * B, 16 * B - (icos(a) * 2200 >> 12), a, 420);
     } else camera(p->x, p->y + 400, p->z, p->yaw, p->pitch);
-    int R = state == 0 ? 11 : nplayers == 2 ? 6 : 8;
+    int R = state == 0 ? 13 : nplayers == 2 ? 8 : 12;
     int cx = state == 0 ? 16 : p->x / B, cz = state == 0 ? 16 : p->z / B;
     for (int x = cx - R; x <= cx + R; x++) for (int z = cz - R; z <= cz + R; z++) {
-        if (x < 0 || z < 0 || x >= WX || z >= WZ) continue;
-        for (int y = 0; y < WY; y++) if (world[x][y][z]) block(x, y, z, world[x][y][z]);
+        if (x < 0 || z < 0 || x >= WX || z >= WZ || (x - cx) * (x - cx) + (z - cz) * (z - cz) > R * R + R) continue;
+        for (int y = 0; y < WY; y++) if (world[x][y][z] && !(solid(get(x, y + 1, z)) && solid(get(x - 1, y, z)) && solid(get(x + 1, y, z)) && solid(get(x, y, z - 1)) && solid(get(x, y, z + 1)) && solid(get(x, y - 1, z)))) block(x, y, z, world[x][y][z]);
     }
+    if (state && p->hit) outline(p->tx, p->ty, p->tz);
     for (int i = 0; i < 6; i++) {
         Animal *a = &an[i];
         int fx = a->dir == 1 ? 1 : a->dir == 3 ? -1 : 0, fz = fx ? 0 : a->dir == 2 ? -1 : 1;
@@ -500,7 +518,7 @@ int main(void) {
             if (a) { setDrawArea(a, &f->draw.clip); addPrim(ot + 7, a); }
         }
         DrawSync(0);
-        VSync(0);
+        VSync(2);
         PutDispEnv(&f->disp);
         DrawOTagEnv(f->ot[0] + OTN - 1, &f->draw);
         if (views == 2) DrawOTag(f->ot[1] + OTN - 1);
